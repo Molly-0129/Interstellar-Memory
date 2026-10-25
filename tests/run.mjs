@@ -49,6 +49,7 @@ class FakeAdapter {
     assertCurrent(h){if(h.key!==this.c.chatId||h.chat!==this.c.chat||h.metadata!==this.c.chatMetadata)throw new Error('聊天已切换');}
     busy(){return false;}
     lock(){return ()=>{};}
+    async promptMessages(chat,messages){return messages.map(message=>({message,text:message.mes}));}
     async tokens(text){return Math.ceil(text.length/4);}
     capacity(){return 1000000;}
     yaml(){return YAML;}
@@ -438,7 +439,7 @@ for (const version of ['1.14.0','1.18.0','1.19.0']) {
                 const body=JSON.parse(args.body);assert.equal(body.avatar_url,'ai.png');
                 if(endpoint==='/api/chats/save') {store.set(body.file_name,clone(body.chat));return{ok:true,json:async()=>version==='1.14.0'?{result:'ok'}:{ok:true}};}
                 assert.equal(endpoint,'/api/chats/get');return{ok:true,json:async()=>clone(store.get(body.file_name))};
-            });
+            },async()=>({getRegexedString:text=>text,regex_placement:{USER_INPUT:1,AI_OUTPUT:2}}));
             const core=version==='1.14.0'?{is_send_press:false}:{isGenerating:()=>false};
             adapter.nativeIsGenerating=generationStateFrom(core);
             const engine=new MemoryEngine(adapter);await engine.run();
@@ -455,6 +456,84 @@ for (const version of ['1.14.0','1.18.0','1.19.0']) {
         } finally {globalThis.document=oldDocument;globalThis.SillyTavern=oldTavern;}
     });
 }
+
+test('总结默认读取发送正则，设置校验拒绝无效开关',()=>{
+    assert.equal(DEFAULTS.usePromptRegex,true);
+    assert.throws(()=>validateSettings({...DEFAULTS,usePromptRegex:'true'}));
+});
+test('原生正则按当前可发送聊天深度和用户/AI 类型执行，不修改原文',async()=>{
+    const calls=[];const chat=[story(0),{...story(99),is_system:true},story(1),
+        {mes:'完整旧总结',is_user:false,is_system:false,extra:{[KEY]:{kind:'summary'}}},story(2)];
+    const before=JSON.stringify(chat);let loads=0;
+    const adapter=new TavernAdapter(()=>({}),undefined,async()=>{loads++;return{regex_placement:{USER_INPUT:1,AI_OUTPUT:2},
+        getRegexedString:(text,placement,options)=>{calls.push({text,placement,...options});return '处理后 '+text;}};});
+    const out=await adapter.promptMessages(chat,[chat[0],chat[2],chat[4]],DEFAULTS);
+    assert.deepEqual(calls.map(x=>[x.placement,x.depth,x.isPrompt]),[[1,3,true],[2,2,true],[1,0,true]]);
+    assert.ok(out.every(x=>x.text.startsWith('处理后 ')));assert.equal(JSON.stringify(chat),before);
+    await adapter.promptMessages(chat,[chat[4]],DEFAULTS);assert.equal(loads,1);
+});
+test('工具消息按普通聊天支持情况参与正则深度',async()=>{
+    const chat=[story(0),{...story(99),is_system:true,extra:{tool_invocations:[]}},story(1)];
+    let supported=false;const depths=[];
+    const adapter=new TavernAdapter(()=>({isToolCallingSupported:()=>supported}),undefined,async()=>({regex_placement:{USER_INPUT:1,AI_OUTPUT:2},
+        getRegexedString:(text,_,opts)=>{depths.push(opts.depth);return text;}}));
+    await adapter.promptMessages(chat,[chat[0]],DEFAULTS);supported=true;
+    await adapter.promptMessages(chat,[chat[0]],DEFAULTS);assert.deepEqual(depths,[1,2]);
+});
+test('切换预设后读取当前规则，模块缓存不缓存处理结果',async()=>{
+    const chat=[story(0)];let current='预设甲';
+    const adapter=new TavernAdapter(()=>({}),undefined,async()=>({regex_placement:{USER_INPUT:1,AI_OUTPUT:2},getRegexedString:()=>current}));
+    assert.equal((await adapter.promptMessages(chat,chat,DEFAULTS))[0].text,'预设甲');
+    current='预设乙';assert.equal((await adapter.promptMessages(chat,chat,DEFAULTS))[0].text,'预设乙');
+});
+test('关闭正则按原文读取，不加载引擎；空选区不加载引擎',async()=>{
+    const chat=[story(0)];const adapter=new TavernAdapter(()=>({}),undefined,async()=>{throw Error('不得调用');});
+    assert.equal((await adapter.promptMessages(chat,chat,{...DEFAULTS,usePromptRegex:false}))[0].text,chat[0].mes);
+    assert.deepEqual(await adapter.promptMessages(chat,[],DEFAULTS),[]);
+});
+test('正则加载失败不默默回退到超长原文',async()=>{
+    const chat=[story(0)];const adapter=new TavernAdapter(()=>({}),undefined,async()=>{throw Error('加载失败');});
+    await assert.rejects(adapter.promptMessages(chat,chat,DEFAULTS),/无法加载酒馆发送正则/);
+});
+test('Token 统计与实际模型材料都使用处理后楼层，原文及检查点不变',async()=>{
+    const adapter=new FakeAdapter(8);const raw=adapter.c.chat.map(m=>m.mes);
+    adapter.promptMessages=async(chat,messages,settings)=>messages.map(message=>({message,text:settings.usePromptRegex?'摘要':message.mes}));
+    const engine=new MemoryEngine(adapter);const stats=await engine.stats();
+    assert.equal(stats.tokens,await adapter.tokens(adapter.c.chat.map(m=>(m.is_user?'用户':'AI')+': 摘要').join('\n\n')));
+    assert.equal(stats.usePromptRegex,true);await engine.run();
+    const input=JSON.parse(adapter.lastRequest.prompt[0].content);
+    assert.ok(input.newMessages.every(m=>m.text==='摘要'));assert.deepEqual(adapter.c.chat.slice(0,8).map(m=>m.mes),raw);
+    const checkpoint=adapter.store.get(engine.state().lastOperation.checkpoint);
+    assert.equal(JSON.stringify(checkpoint.chat.map(m=>m.mes)),JSON.stringify(raw));
+    assert.equal(engine.state().lastOperation.sourceMode,'prompt-regex');
+});
+test('自动触发按正则后 Token 判断，原文再长也不提前触发',async()=>{
+    const adapter=new FakeAdapter(8);adapter.c.chat.forEach(m=>{m.mes='正文'.repeat(5000);});
+    adapter.promptMessages=async(chat,messages)=>messages.map(message=>({message,text:'短摘要'}));
+    const engine=new MemoryEngine(adapter);engine.state().settings={autoEnabled:true,autoMessages:8,autoTokens:200};
+    await engine.tick(true);assert.equal(adapter.calls,0);assert.equal(engine.state().revision,0);
+    engine.state().settings.autoTokens=1;await engine.tick(true);assert.equal(adapter.calls,1);
+});
+test('正则将所有楼层过滤为空时停止生成且不隐藏',async()=>{
+    const adapter=new FakeAdapter(8);adapter.promptMessages=async(chat,messages)=>messages.map(message=>({message,text:''}));
+    const engine=new MemoryEngine(adapter);await assert.rejects(engine.run(),/处理后为空/);
+    assert.equal(adapter.calls,0);assert.equal(engine.state().revision,0);assert.equal(adapter.c.chat.some(m=>m.is_system),false);
+});
+test('已有星间记忆和用户锁定材料完整提供，原始输入开关可恢复',async()=>{
+    const adapter=new FakeAdapter(8);const engine=new MemoryEngine(adapter);await engine.run();
+    const previous=adapter.c.chat.at(-1).mes;adapter.c.chat.push(story(8),story(9));
+    engine.state().settings.lockedText='锁定原话';engine.state().settings.usePromptRegex=false;
+    adapter.promptMessages=async(chat,messages,settings)=>messages.map(message=>({message,text:settings.usePromptRegex?'正则摘要':message.mes}));
+    await engine.run();const input=JSON.parse(adapter.lastRequest.prompt[0].content);
+    assert.equal(input.previousSummary,previous);assert.equal(input.lockedRecords,'锁定原话');
+    assert.deepEqual(input.newMessages.map(m=>m.text),['剧情 8','剧情 9']);
+});
+test('处理输入和统计期间修改来源会在生成及保存检查点前中止',async()=>{
+    const adapter=new FakeAdapter(8);const originalTokens=adapter.tokens.bind(adapter);
+    adapter.tokens=async text=>{if(text.includes('newMessages'))adapter.c.chat[0].mes='期间被编辑';return originalTokens(text);};
+    const engine=new MemoryEngine(adapter);await assert.rejects(engine.run(),/已变化/);
+    assert.equal(adapter.calls,0);assert.equal(adapter.store.size,0);assert.equal(adapter.c.chat.some(m=>m.is_system),false);
+});
 
 export async function runTests() {
     const results=[];

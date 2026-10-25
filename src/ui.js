@@ -149,7 +149,7 @@ export class MemoryUI {
                 if (token !== sequence || !content.isConnected) return;
                 const settings = settingsOf(this.engine.state());
                 status.textContent = '未隐藏剧情 ' + stats.count + ' 层 · ' + stats.tokens.toLocaleString() +
-                    ' Token；有效记忆 ' + stats.memoryTokens.toLocaleString() + ' Token；总结版本 ' + stats.revision +
+                    ' Token（' + (stats.usePromptRegex ? '发送正则后' : '原文') + '）；有效记忆 ' + stats.memoryTokens.toLocaleString() + ' Token；总结版本 ' + stats.revision +
                     (stats.grace ? '\n暂留 ' + stats.grace.retained + ' 层；新增剧情 ' + Math.min(4, stats.grace.progress) + '/4 层' : '');
                 warning.textContent = stats.error || (this.engine.running ? '正在整理并等待模型返回，请稍候…' : (stats.pending ? '上次操作中断，请先恢复。' : ''));
                 ordinary.disabled = this.engine.running || stats.pending;
@@ -174,6 +174,11 @@ export class MemoryUI {
         const messages = field(automatic, '未隐藏剧情层数 ≥', settings.autoMessages, 'number');
         const tokens = field(automatic, '且：未隐藏剧情 Token ≥', settings.autoTokens, 'number');
         automatic.append(el('p', '两个条件同时满足，在 AI 回复完成后触发。总结消息不计入层数和这里的 Token。', 'im-note'));
+        const input = section(content, '总结读取的楼层内容');
+        input.open = true;
+        const usePromptRegex = field(input, '按发送正则读取楼层（默认开启）', settings.usePromptRegex, 'checkbox');
+        input.append(el('p', '使用当前启用的全局、角色和预设正则，按普通聊天的用户/AI 类型与深度处理；仅显示美化的规则不参与。关闭后读取原文。Token 与自动触发使用同一份处理后内容。原文及检查点完整保留。', 'im-note'));
+        input.append(el('p', '上一份星间总结与用户锁定材料仍作为完整记忆提供。正则去掉的正文细节不会自动补回；此选项不额外载入整套预设或世界书。剧情 Token 只统计楼层，完整请求会另计总结指令和补充材料。', 'im-note'));
         const archive = section(content, '分卷与请求容量');
         const archiveTokens = field(archive, '分卷解锁：有效记忆 Token ≥', settings.archiveTokens, 'number');
         const response = field(archive, '总结最大输出 Token', settings.responseTokens, 'number');
@@ -193,7 +198,7 @@ export class MemoryUI {
         content.append(button('保存设置', () => this.attempt(async () => {
             this.engine.adapter.assertCurrent(handle);
             await this.engine.saveSettings({
-                ...settings, autoEnabled: auto.checked, autoMessages: Number(messages.value), autoTokens: Number(tokens.value),
+                ...settings, usePromptRegex: usePromptRegex.checked, autoEnabled: auto.checked, autoMessages: Number(messages.value), autoTokens: Number(tokens.value),
                 archiveTokens: Number(archiveTokens.value), responseTokens: Number(response.value), contextLimit: Number(capacity.value),
                 ordinaryPrompt: ordinary.value, archivePrompt: archival.value,
                 lockedText: locks.value, foreshadowing: foreshadowing.value, archiveNotes: notes.value,

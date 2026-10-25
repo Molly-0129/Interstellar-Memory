@@ -1,7 +1,7 @@
 import {
     KEY, clone, uuid, digest, tag, isStory, isSummary, ensureIds, chatHash, contentHash,
     blankState, stateOf, settingsOf, activeOf, memoryOf, validateActive, hiddenPlan, graceProgress,
-    setHidden, eligibleStats, shouldAuto, validateSettings,
+    setHidden, shouldAuto, validateSettings,
 } from './model.js';
 import { buildRequest } from './prompts.js';
 import { parseResult } from './schema.js';
@@ -26,16 +26,23 @@ export class MemoryEngine {
         try { await this.adapter.saveVerified(handle); } catch (e) { state.settings = before; throw e; }
         this.changed();
     }
+    async storyInput(handle, messages, settings) {
+        const prepared = await this.adapter.promptMessages(handle.chat, messages, settings);
+        this.adapter.assertCurrent(handle);
+        return { prepared, count: messages.length,
+            text: prepared.filter(record => record.text.trim()).map(({ message, text }) =>
+                (message.is_user ? '用户' : message.name || 'AI') + ': ' + text).join('\n\n') };
+    }
     async stats() {
         const handle = this.adapter.capture();
         const state = this.state();
-        const stats = eligibleStats(handle.chat);
-        const memory = memoryOf(handle.chat, state);
+        const settings = settingsOf(state);
+        const stats = await this.storyInput(handle, handle.chat.filter(isStory), settings);
         const [tokens, memoryTokens] = await Promise.all([
             this.adapter.tokens(stats.text), this.adapter.tokens(activeOf(handle.chat, state)?.mes ?? ''),
         ]);
         this.adapter.assertCurrent(handle);
-        return { count: stats.count, tokens, memoryTokens, revision: state.revision, error: state.error,
+        return { count: stats.count, tokens, memoryTokens, usePromptRegex: settings.usePromptRegex, revision: state.revision, error: state.error,
             grace: state.grace ? { retained: state.grace.ids.length, progress: graceProgress(handle.chat, state.grace) } : null,
             pending: !!state.pending, checkpoint: state.lastOperation?.checkpoint ?? state.pending?.checkpoint ?? null };
     }
@@ -68,6 +75,7 @@ export class MemoryEngine {
         let responseRaw = null;
         try {
             ensureIds(handle.chat);
+            const sourceHash = await chatHash(handle.chat);
             await validateActive(handle.chat, state);
             const settings = settingsOf(state);
             const previous = activeOf(handle.chat, state);
@@ -79,7 +87,11 @@ export class MemoryEngine {
             if (mode === 'archive' && (!previous || memoryTokens < settings.archiveTokens)) throw new Error('分卷尚未解锁：有效记忆需达到 ' + settings.archiveTokens + ' Token。');
             // Archive only reorganizes covered memory; fresh prose stays visible until an ordinary summary.
             const selected = mode === 'ordinary' ? fresh : [];
-            const records = await Promise.all(selected.map(async m => ({ id: tag(m).id, role: m.is_user ? 'user' : 'assistant', name: m.name, text: m.mes })));
+            const source = await this.storyInput(handle, selected, settings);
+            const records = source.prepared.filter(record => record.text.trim()).map(({ message, text }) => ({
+                id: tag(message).id, role: message.is_user ? 'user' : 'assistant', name: message.name, text,
+            }));
+            if (mode === 'ordinary' && !records.length) throw new Error('待总结楼层处理后为空，请检查发送正则，或在设置中改为读取原文。');
             const input = {
                 previousSummary: previous?.mes ?? '',
                 newMessages: records,
@@ -98,8 +110,7 @@ export class MemoryEngine {
             if (requestTokens + settings.responseTokens + 2048 > capacity) {
                 throw new Error('请求约需 ' + requestTokens + ' Token，另预留输出 ' + settings.responseTokens + ' 与格式余量 2048，超过容量 ' + capacity + '。请调整容量/输出上限，或使用更大窗口模型。原文未隐藏。');
             }
-            this.guard(handle);
-            const sourceHash = await chatHash(handle.chat);
+            await this.guard(handle, sourceHash);
             state.error = '';
             await this.adapter.saveVerified(handle);
             this.guard(handle);
@@ -107,7 +118,7 @@ export class MemoryEngine {
             const checkpoint = await this.adapter.checkpoint(handle, id);
             await this.guard(handle, sourceHash);
             operation = {
-                id, mode, checkpoint, beforeState: clone(state), beforeHidden: Object.fromEntries(handle.chat.map(m => [tag(m).id, !!m.is_system])),
+                id, mode, sourceMode: settings.usePromptRegex ? 'prompt-regex' : 'raw', checkpoint, beforeState: clone(state), beforeHidden: Object.fromEntries(handle.chat.map(m => [tag(m).id, !!m.is_system])),
                 sourceHash, phase: 'generating', summaryId: null, createdAt: new Date().toISOString(),
             };
             // Avoid recursively embedding all past operations.
@@ -225,8 +236,8 @@ export class MemoryEngine {
         if (!settings.autoEnabled || current.pending || current.error) return;
         const stories = handle.chat.filter(isStory);
         if (!stories.length || stories.at(-1).is_user) return; // completed assistant turn only
-        const stats = eligibleStats(handle.chat);
-        if (stats.count < settings.autoMessages) return;
+        if (stories.length < settings.autoMessages) return;
+        const stats = await this.storyInput(handle, stories, settings);
         const tokens = await this.adapter.tokens(stats.text);
         this.adapter.assertCurrent(handle);
         if (!shouldAuto(settings, stats.count, tokens)) return;

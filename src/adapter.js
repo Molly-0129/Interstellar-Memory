@@ -25,9 +25,10 @@ export function compatibilityIssues(context, libs) {
     return missing;
 }
 export class TavernAdapter {
-    constructor(getContext = () => globalThis.SillyTavern.getContext(), fetcher = (...args) => fetch(...args)) {
+    constructor(getContext = () => globalThis.SillyTavern.getContext(), fetcher = (...args) => fetch(...args), regexLoader = () => import('/scripts/extensions/regex/engine.js')) {
         this.getContext = getContext;
         this.fetcher = fetcher;
+        this.regexLoader = regexLoader;
     }
     context() { return this.getContext(); }
     capture() {
@@ -109,6 +110,35 @@ export class TavernAdapter {
         const card = c.characters?.[c.characterId];
         const data = card?.data ?? card ?? {};
         return { name: card?.name ?? data.name ?? '', description: data.description ?? '', personality: data.personality ?? '', scenario: data.scenario ?? '' };
+    }
+    async promptMessages(chat, messages, settings) {
+        if (!settings.usePromptRegex) return messages.map(message => ({ message, text: message.mes }));
+        if (!messages.length) return [];
+        let regex;
+        try {
+            this.regexModule ??= await this.regexLoader();
+            regex = this.regexModule;
+            if (typeof regex.getRegexedString !== 'function' ||
+                regex.regex_placement?.USER_INPUT === undefined || regex.regex_placement?.AI_OUTPUT === undefined) {
+                throw new Error('正则接口不完整');
+            }
+        } catch (error) {
+            throw new Error('无法加载酒馆发送正则：' + error.message + '。可在设置中关闭“按发送正则读取楼层”后读取原文。');
+        }
+        // Match normal Generate depth, including the active summary and supported tool messages.
+        // Resolve the native module once, but let it read the currently active scripts on every call.
+        const canUseTools = this.context().isToolCallingSupported?.() ?? false;
+        const core = chat.filter(message => !message.is_system ||
+            (canUseTools && Array.isArray(message.extra?.tool_invocations)));
+        const indices = new Map(core.map((message, index) => [message, index]));
+        return messages.map(message => {
+            const index = indices.get(message);
+            if (index === undefined) throw new Error('总结来源不在当前可发送楼层中，已停止整理。');
+            const placement = message.is_user ? regex.regex_placement.USER_INPUT : regex.regex_placement.AI_OUTPUT;
+            const text = regex.getRegexedString(message.mes, placement, { isPrompt: true, depth: core.length - index - 1 });
+            if (typeof text !== 'string') throw new Error('酒馆正则返回了无效结果，原文未改动。');
+            return { message, text };
+        });
     }
     async tokens(text) {
         const count = await this.context().getTokenCountAsync(text);

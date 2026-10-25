@@ -38,7 +38,13 @@
         "https://github.com/SillyTavern/SillyTavern/blob/1.14.0/public/script.js",
         "https://github.com/SillyTavern/SillyTavern/blob/1.14.0/public/lib.js",
         "https://github.com/SillyTavern/SillyTavern/blob/1.14.0/public/scripts/events.js"
-      ]
+      ],
+      "regexEngine": {
+        "getRegexedString": true,
+        "userAndAssistantPlacement": true,
+        "allowedCurrentScripts": true,
+        "source": "https://github.com/SillyTavern/SillyTavern/blob/1.14.0/public/scripts/extensions/regex/engine.js"
+      }
     },
     {
       "version": "1.15.0",
@@ -190,7 +196,13 @@
         "https://github.com/SillyTavern/SillyTavern/blob/1.18.0/public/script.js",
         "https://github.com/SillyTavern/SillyTavern/blob/1.18.0/public/lib.js",
         "https://github.com/SillyTavern/SillyTavern/blob/1.18.0/public/scripts/events.js"
-      ]
+      ],
+      "regexEngine": {
+        "getRegexedString": true,
+        "userAndAssistantPlacement": true,
+        "allowedCurrentScripts": true,
+        "source": "https://github.com/SillyTavern/SillyTavern/blob/1.18.0/public/scripts/extensions/regex/engine.js"
+      }
     },
     {
       "version": "1.19.0",
@@ -228,7 +240,13 @@
         "https://github.com/SillyTavern/SillyTavern/blob/1.19.0/public/script.js",
         "https://github.com/SillyTavern/SillyTavern/blob/1.19.0/public/lib.js",
         "https://github.com/SillyTavern/SillyTavern/blob/1.19.0/public/scripts/events.js"
-      ]
+      ],
+      "regexEngine": {
+        "getRegexedString": true,
+        "userAndAssistantPlacement": true,
+        "allowedCurrentScripts": true,
+        "source": "https://github.com/SillyTavern/SillyTavern/blob/1.19.0/public/scripts/extensions/regex/engine.js"
+      }
     }
   ]
 }

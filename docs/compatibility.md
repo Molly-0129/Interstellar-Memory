@@ -61,3 +61,15 @@
 - [1.14 保存端点](https://github.com/SillyTavern/SillyTavern/blob/1.14.0/src/endpoints/chats.js)
 - [1.18 上下文接口](https://github.com/SillyTavern/SillyTavern/blob/1.18.0/public/scripts/st-context.js)
 - [1.18 保存端点](https://github.com/SillyTavern/SillyTavern/blob/1.18.0/src/endpoints/chats.js)
+
+## 0.2.7：发送正则接口（2026-10-25）
+
+按官方 1.14.0、1.18.0、1.19.0 标签核对 public/scripts/extensions/regex/engine.js：三个版本均导出 getRegexedString(rawString, placement, {characterOverride, isMarkdown, isPrompt, isEdit, depth}) 与 regex_placement。普通 Generate 对未隐藏 coreChat 的正文逐条使用 isPrompt=true、USER_INPUT/AI_OUTPUT 和 depth=coreChat.length-index-1（非续写）；扩展沿用此处理，深度基于当前可发送聊天，包括旧总结与允许的工具消息，不只计算本次新增剧情。
+
+引擎自身筛选 allowedOnly 的全局、角色、预设规则，判断 disabled、promptOnly、minDepth/maxDepth；插件不复制规则表，也不强制执行被禁用的规则。generateRaw 的 createRawPrompt 不再次对输入执行这一层 getRegexedString，因此逐条正文只处理一次。
+
+76 项自动化检查包括消息类型、深度、切换规则、原文取材、加载失败、Token 与自动触发、原文/检查点不变、空输入停止及准备期间来源编辑保护。接口调用通过注入模拟验证；未将真实用户故事或完整正则配置上传到仓库。
+
+- [1.14 原生正则引擎](https://github.com/SillyTavern/SillyTavern/blob/1.14.0/public/scripts/extensions/regex/engine.js)
+- [1.18 原生正则引擎](https://github.com/SillyTavern/SillyTavern/blob/1.18.0/public/scripts/extensions/regex/engine.js)
+- [1.19 普通聊天预处理](https://github.com/SillyTavern/SillyTavern/blob/1.19.0/public/script.js)
