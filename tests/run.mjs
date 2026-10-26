@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
 import * as YAML from 'yaml';
 import { KEY, clone, blankState, ensureIds, tag, isStory, memoryOf, hiddenPlan, graceProgress, shouldAuto, DEFAULTS, validateSettings } from '../src/model.js';
 import { parseResult } from '../src/schema.js';
+import { readExternalMemory } from '../src/external.js';
+import { scanTaggedSummaries } from '../src/manual.js';
 import { buildRequest, ORDINARY_PROMPT, ARCHIVE_PROMPT } from '../src/prompts.js';
 import { MemoryEngine } from '../src/engine.js';
 import { TavernAdapter, generationStateFrom, compatibilityIssues } from '../src/adapter.js';
@@ -50,6 +52,7 @@ class FakeAdapter {
     busy(){return false;}
     lock(){return ()=>{};}
     async promptMessages(chat,messages){return messages.map(message=>({message,text:message.mes}));}
+    async externalMemory(){return [];}
     async tokens(text){return Math.ceil(text.length/4);}
     capacity(){return 1000000;}
     yaml(){return YAML;}
@@ -533,6 +536,133 @@ test('处理输入和统计期间修改来源会在生成及保存检查点前�
     adapter.tokens=async text=>{if(text.includes('newMessages'))adapter.c.chat[0].mes='期间被编辑';return originalTokens(text);};
     const engine=new MemoryEngine(adapter);await assert.rejects(engine.run(),/已变化/);
     assert.equal(adapter.calls,0);assert.equal(adapter.store.size,0);assert.equal(adapter.c.chat.some(m=>m.is_system),false);
+});
+
+test('通用外部记忆读取有效槽、过滤条件和宏，不改动槽位',async()=>{
+    const slots={memory:{value:'约定 {{char}}',position:1,depth:99,role:0,filter:async()=>true},
+        blocked:{value:'禁止读',position:1,filter:async()=>false},none:{value:'未启用',position:-1}};
+    const out=await readExternalMemory({extensionPrompts:slots,substituteParams:s=>s.replace('{{char}}','甲')},{},null);
+    assert.equal(out.length,1);assert.equal(out[0].text,'约定 甲');assert.equal(slots.memory.value,'约定 {{char}}');
+});
+test('柏宝书公开 API 补足旧历史与状态，保留不完整覆盖信息',async()=>{
+    const calls=[];const handle={chatId:'one',groupId:null,chat:[story(0),story(1)]};
+    const api={apiVersion:1,getSnapshot:()=>({chat:{id:'one',groupId:null},state:{地点:'港口'},coverage:{complete:false,missingAiFloors:[1]}}),
+        getHistory:args=>{calls.push(args);return{relativeText:'之前的誓言',coverage:{complete:false,missingAiFloors:[1]}};}};
+    const out=await readExternalMemory({},handle,api);assert.equal(out.length,2);
+    assert.equal(out[0].text,'之前的誓言');assert.equal(out[0].coverage.complete,false);
+    assert.equal(calls[0].before,2);assert.ok(out[1].text.includes('港口'));
+});
+test('柏宝书标准注入已齐全时不重复读取公开 API',async()=>{
+    const c={extensionPrompts:{baibai_book_memory_history:{value:'历史',position:1},baibai_book_memory_state:{value:'状态',position:1}}};
+    const out=await readExternalMemory(c,{}, {apiVersion:1,getSnapshot(){throw Error('不应调用');}});assert.equal(out.length,2);
+});
+test('拒绝读取属于其他聊天的柏宝书记忆',async()=>{
+    await assert.rejects(readExternalMemory({}, {chatId:'one'}, {apiVersion:1,getSnapshot:()=>({chat:{id:'two'}})}),/不属于当前聊天/);
+});
+test('外部记忆进入实际总结材料与容量统计，仍不改写提示词',async()=>{
+    const adapter=new FakeAdapter(8);adapter.externalMemory=async()=>[{source:'其他插件',text:'早期承诺'}];
+    const engine=new MemoryEngine(adapter);const stats=await engine.stats();assert.ok(stats.externalTokens>0);
+    await engine.run();assert.equal(JSON.parse(adapter.lastRequest.prompt[0].content).externalMemory[0].text,'早期承诺');
+    assert.equal(adapter.lastRequest.systemPrompt,ORDINARY_PROMPT);
+});
+test('外部记忆开关关闭时不读取提示槽和公开 API',async()=>{
+    const c={};Object.defineProperty(c,'extensionPrompts',{get(){throw Error('不应读取');}});
+    const adapter=new TavernAdapter(()=>c);assert.deepEqual(await adapter.externalMemory({...DEFAULTS,includeExternalMemory:false}),[]);
+});
+test('有效标签可在用户或 AI 消息中检测，空模板、多标签及隐藏消息不接管',()=>{
+    const raw=encode(ordinary());const chat=[{...story(0),mes:raw},{...story(1),mes:'说明\n'+raw+'\n结束'},
+        {...story(2),mes:'<星间大总结>模板</星间大总结>'},{...story(3),mes:raw+raw},
+        {...story(4),mes:raw,is_system:true}];
+    const report=scanTaggedSummaries(chat,YAML);assert.equal(report.candidates.length,2);assert.equal(report.invalid.length,2);
+    assert.equal(report.candidates[1].raw,raw);
+});
+async function manualFixture(count=8,user=false,mode='ordinary',wrapper=false) {
+    const adapter=new FakeAdapter(count);const raw=encode(mode==='archive'?archive():ordinary(),mode);
+    adapter.c.chat.push({...story(count,user),mes:wrapper?'说明\n'+raw+'\n完毕':raw});
+    const engine=new MemoryEngine(adapter);return{adapter,engine,raw,index:count};
+}
+async function adoptFixture(fixture,start=0,end=fixture.index-1) {
+    const scan=await fixture.engine.scanManual();return fixture.engine.adoptManual({index:fixture.index,start,end,fingerprint:scan.fingerprint});
+}
+for(const user of [false,true])test((user?'用户粘贴':'AI 输出')+' 手动总结在原楼接管，不重发、不复制、不改正文',async()=>{
+    const f=await manualFixture(8,user,'ordinary',true);const before=f.adapter.c.chat[f.index].mes;
+    await adoptFixture(f);assert.equal(f.adapter.calls,0);assert.equal(f.adapter.c.chat.length,9);
+    assert.equal(f.adapter.c.chat[f.index].mes,before);assert.equal(f.adapter.c.chat[f.index].is_user,user);
+    assert.equal(f.engine.state().revision,1);assert.equal(tag(f.adapter.c.chat[f.index]).memory.raw,f.raw);
+    assert.equal(f.adapter.c.chat.filter(isStory).length,4);assert.equal(f.adapter.c.chat[f.index].is_system,false);
+    f.adapter.c.chat.push(...[9,10,11,12].map(i=>story(i)));await f.engine.tick();
+    assert.ok(f.adapter.c.chat.slice(0,8).every(m=>m.is_system));assert.equal(f.adapter.c.chat[f.index].is_system,false);
+});
+test('扫描未确认前不改元数据、不隐藏、不调用模型',async()=>{
+    const f=await manualFixture();const before=JSON.stringify(f.adapter.c.chat),metadata=JSON.stringify(f.adapter.c.chatMetadata);await f.engine.scanManual();
+    assert.equal(JSON.stringify(f.adapter.c.chat),before);assert.equal(JSON.stringify(f.adapter.c.chatMetadata),metadata);assert.equal(f.adapter.saves,0);assert.equal(f.adapter.calls,0);
+});
+test('手动覆盖范围可修改，仅管理确认范围，摘要后的新消息不被隐藏',async()=>{
+    const f=await manualFixture();await adoptFixture(f,2,5);
+    f.adapter.c.chat.push(...[9,10,11,12].map(i=>story(i)));await f.engine.tick();
+    assert.ok(f.adapter.c.chat.slice(2,6).every(m=>m.is_system));
+    assert.ok([0,1,6,7,8,9,10,11,12].every(i=>!f.adapter.c.chat[i].is_system));
+});
+test('扫描后楼层或正文发生变化时拒绝按旧范围接管',async()=>{
+    const f=await manualFixture();const scan=await f.engine.scanManual();f.adapter.c.chat[0].mes='编辑后的正文';
+    await assert.rejects(f.engine.adoptManual({index:8,start:0,end:7,fingerprint:scan.fingerprint}),/请重新扫描/);
+    assert.equal(f.adapter.saves,0);assert.equal(f.engine.state().revision,0);assert.equal(f.adapter.c.chat.some(m=>m.is_system),false);
+});
+for(const failAt of [2,3])test('手动接管第 '+failAt+' 次保存失败可恢复，原手动总结不被删改或隐藏',async()=>{
+    const f=await manualFixture();f.adapter.failAt=failAt;await assert.rejects(adoptFixture(f),/保存失败/);
+    assert.equal(f.engine.state().revision,0);assert.equal(f.adapter.c.chat.some(m=>m.is_system),false);
+    assert.equal(tag(f.adapter.c.chat[8]).kind,undefined);assert.ok(f.engine.state().pending);
+    await f.engine.recover();assert.equal(f.engine.state().pending,null);assert.equal(f.adapter.c.chat[8].mes,f.raw);
+    assert.equal(tag(f.adapter.c.chat[8]).kind,undefined);assert.equal(f.adapter.c.chat[8].is_system,false);
+});
+test('撤销手动接管保留后续消息及原手动总结，恢复先前隐藏状态',async()=>{
+    const f=await manualFixture();await adoptFixture(f);f.adapter.c.chat.push(story(9),story(10));await f.engine.undo();
+    assert.equal(f.engine.state().revision,0);assert.equal(f.adapter.c.chat.length,11);
+    assert.equal(f.adapter.c.chat[8].mes,f.raw);assert.equal(tag(f.adapter.c.chat[8]).kind,undefined);
+    assert.equal(f.adapter.c.chat.some(m=>m.is_system),false);
+});
+test('已继续聊天四层再接管时直接结束暂留，始终保护总结',async()=>{
+    const f=await manualFixture();f.adapter.c.chat.push(...[9,10,11,12].map(i=>story(i)));await adoptFixture(f);
+    assert.equal(f.engine.state().grace,null);assert.ok(f.adapter.c.chat.slice(0,8).every(m=>m.is_system));
+    assert.ok(f.adapter.c.chat.slice(8).every(m=>!m.is_system));
+});
+test('手动卷宗可接管为现有记忆，不触发新的模型分卷生成',async()=>{
+    const f=await manualFixture(8,false,'archive');await adoptFixture(f);
+    assert.equal(tag(f.adapter.c.chat[8]).mode,'archive');assert.equal(f.adapter.calls,0);assert.equal(f.engine.state().revision,1);
+});
+test('首楼即粘贴总结时可接管，不需要虚构覆盖正文',async()=>{
+    const f=await manualFixture(0,true);await adoptFixture(f,0,-1);
+    assert.equal(f.engine.state().revision,1);assert.equal(f.adapter.c.chat.length,1);assert.equal(f.engine.state().grace,null);
+});
+test('手动总结接替旧总结，继承旧覆盖并可被下一次普通总结接替',async()=>{
+    const adapter=new FakeAdapter(8);const engine=new MemoryEngine(adapter);await engine.run();const old=adapter.c.chat.at(-1);
+    adapter.c.chat.push(story(9),{...story(10,false),mes:encode(ordinary())});
+    const f={adapter,engine,index:10};await adoptFixture(f);assert.equal(old.is_system,true);
+    const manual=adapter.c.chat[10];adapter.c.chat.push(story(11),story(12));await engine.run();
+    assert.equal(manual.is_system,true);assert.equal(engine.state().revision,3);
+});
+test('手动总结完成后只提示一次，不自动额外发起大总结',async()=>{
+    const f=await manualFixture();let notices=0;f.adapter.notify=()=>{notices++;};
+    f.engine.state().settings={autoEnabled:true,autoMessages:1,autoTokens:1};
+    await f.engine.tick(true);await f.engine.tick(true);assert.equal(notices,1);assert.equal(f.adapter.calls,0);
+    assert.equal(f.adapter.c.chat.some(m=>m.is_system),false);
+});
+
+test('只有外部历史且无新增正文时也可迁入星间记忆',async()=>{
+    const adapter=new FakeAdapter(0);adapter.externalMemory=async()=>[{source:'旧记忆',text:'历史承诺'}];
+    const engine=new MemoryEngine(adapter);await engine.run();assert.equal(engine.state().revision,1);
+    assert.equal(JSON.parse(adapter.lastRequest.prompt[0].content).newMessages.length,0);
+    assert.equal(adapter.c.chat.length,1);assert.equal(engine.state().grace,null);
+});
+test('手动接管前检查点失败不改变原消息或隐藏状态',async()=>{
+    const f=await manualFixture();f.adapter.checkpoint=()=>{throw Error('检查点失败');};
+    await assert.rejects(adoptFixture(f),/检查点失败/);assert.equal(f.engine.state().revision,0);
+    assert.equal(f.adapter.c.chat.some(m=>m.is_system),false);assert.equal(tag(f.adapter.c.chat[8]).kind,undefined);
+});
+test('手动接管范围不能越过总结本身，已接管消息不被重复扫描',async()=>{
+    const f=await manualFixture();let scan=await f.engine.scanManual();
+    await assert.rejects(f.engine.adoptManual({index:8,start:0,end:8,fingerprint:scan.fingerprint}),/覆盖范围/);
+    await adoptFixture(f);scan=await f.engine.scanManual();assert.equal(scan.candidates.length,0);
 });
 
 export async function runTests() {

@@ -73,3 +73,14 @@
 - [1.14 原生正则引擎](https://github.com/SillyTavern/SillyTavern/blob/1.14.0/public/scripts/extensions/regex/engine.js)
 - [1.18 原生正则引擎](https://github.com/SillyTavern/SillyTavern/blob/1.18.0/public/scripts/extensions/regex/engine.js)
 - [1.19 普通聊天预处理](https://github.com/SillyTavern/SillyTavern/blob/1.19.0/public/script.js)
+
+## 0.3.0：标准外部记忆与手动总结（2026-10-26）
+
+继续采用 generateRaw 独立请求。对照 1.19 的 getAllExtensionPrompts/getExtensionPromptByName：读取 extensionPrompts 中位置为 0/1/2、非空且 filter() 允许的槽，调用 substituteParams 展开；不读取 NONE=-1 槽，也不重注册、清空或写回这些槽。扩展来源角色、深度和位置作为材料元信息保留。它不等价于触发完整 Generate，生成钩子临时注入的记忆不承诺被捕获。
+
+柏宝书核对版本为 manifest 1.3.4，提交 71c8fe59e2006a9230a64d0e0411fd90a8c6fe8a。其 src/memory/inject.ts 使用 baibai_book_memory_history 与 baibai_book_memory_state 标准槽。PUBLIC_API.md 声明 STBaiBaiBook API v1 返回深拷贝 DTO，getHistory 读取压缩历史，getSnapshot 读取状态并提供聊天身份和 coverage。扩展仅在对应槽缺失时使用这些公开只读方法，核对 chat.id/groupId，保留覆盖缺口，不读取其内部 store 或改写其记录。
+
+- [柏宝书公开 API](https://github.com/baibai-git/ST-BaiBai-Book/blob/71c8fe59e2006a9230a64d0e0411fd90a8c6fe8a/PUBLIC_API.md)
+- [柏宝书注入实现](https://github.com/baibai-git/ST-BaiBai-Book/blob/71c8fe59e2006a9230a64d0e0411fd90a8c6fe8a/src/memory/inject.ts)
+
+手动扫描与接管不调用模型，沿用标签/YAML 校验和原生 Popup。兼容用户和 AI 楼层，按确认范围管理，保留原消息角色及完整文本。99 项检查为模拟验证，未宣称第三方插件所有私有钩子均兼容。

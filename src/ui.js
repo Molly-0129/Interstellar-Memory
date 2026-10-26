@@ -1,4 +1,4 @@
-import { DEFAULTS, settingsOf, stateOf, clone, KEY } from './model.js';
+import { DEFAULTS, settingsOf, stateOf, clone, KEY, isStory, tag, activeOf } from './model.js';
 import { ORDINARY_PROMPT, ARCHIVE_PROMPT } from './prompts.js';
 
 const el = (tag, text, className = '') => {
@@ -115,6 +115,7 @@ export class MemoryUI {
         const utilities = el('div', undefined, 'im-actions');
         utilities.append(
             button('设置', () => this.attempt(() => this.settings())),
+            button('扫描并接管手动总结', () => this.attempt(() => this.scanManual())),
             button('恢复中断操作', () => this.attempt(async () => { this.engine.adapter.assertCurrent(captured); await this.engine.recover(); })),
             button('撤销上次整理', () => this.attempt(async () => {
                 this.engine.adapter.assertCurrent(captured);
@@ -149,9 +150,10 @@ export class MemoryUI {
                 if (token !== sequence || !content.isConnected) return;
                 const settings = settingsOf(this.engine.state());
                 status.textContent = '未隐藏剧情 ' + stats.count + ' 层 · ' + stats.tokens.toLocaleString() +
-                    ' Token（' + (stats.usePromptRegex ? '发送正则后' : '原文') + '）；有效记忆 ' + stats.memoryTokens.toLocaleString() + ' Token；总结版本 ' + stats.revision +
-                    (stats.grace ? '\n暂留 ' + stats.grace.retained + ' 层；新增剧情 ' + Math.min(4, stats.grace.progress) + '/4 层' : '');
-                warning.textContent = stats.error || (this.engine.running ? '正在整理并等待模型返回，请稍候…' : (stats.pending ? '上次操作中断，请先恢复。' : ''));
+                    ' Token（' + (stats.usePromptRegex ? '发送正则后' : '原文') + '）；有效记忆 ' + stats.memoryTokens.toLocaleString() + ' Token；外部记忆 ' + (stats.externalSources || []).length + ' 份 · ' + (stats.externalTokens || 0).toLocaleString() + ' Token；总结版本 ' + stats.revision +
+                    (stats.grace ? '\n暂留 ' + stats.grace.retained + ' 层；新增剧情 ' + Math.min(4, stats.grace.progress) + '/4 层' : '') +
+                    (stats.manualCount ? '\n检测到 ' + stats.manualCount + ' 条未接管总结，请点击“扫描并接管手动总结”。' : '');
+                warning.textContent = stats.error || (this.engine.running ? '正在整理并等待模型返回，请稍候…' : (stats.pending ? '上次操作中断，请先恢复。' : (stats.externalWarnings || []).join('\n')));
                 ordinary.disabled = this.engine.running || stats.pending;
                 archive.disabled = this.engine.running || stats.pending || !stats.revision || stats.memoryTokens < settings.archiveTokens;
                 archive.title = archive.disabled ? '有效记忆达到 ' + settings.archiveTokens.toLocaleString() + ' Token 后开放' : '按自然故事阶段归档';
@@ -162,6 +164,40 @@ export class MemoryUI {
         const show = this.popup(content);
         await update();
         try { await show; } finally { this.panels.delete(update); }
+    }
+    async scanManual() {
+        const handle = this.engine.adapter.capture();
+        const report = await this.engine.scanManual();
+        const content = el('div', undefined, 'im-panel');
+        content.append(el('h3', '扫描并接管手动总结'));
+        content.append(el('p', '识别用户或 AI 消息中的 <星间大总结> 或 <星间卷宗>，按原协议检查 YAML。默认覆盖到总结消息的上一层，也可修改起止楼层。接管保留该楼原文和位置，先保存检查点再隐藏；可撤销。楼层编号从 #0 开始。', 'im-note'));
+        if (!report.candidates.length) content.append(el('p', '没有可接管的总结。'));
+        const previous = activeOf(handle.chat, this.engine.state());
+        const covered = previous ? tag(previous).coverage : {};
+        for (const candidate of [...report.candidates].reverse()) {
+            const row = section(content, '#' + candidate.index + ' · ' + (candidate.mode === 'archive' ? '分卷总结' : '普通大总结'));
+            row.open = true;
+            const first = handle.chat.findIndex((message, index) => index < candidate.index && isStory(message) && !Object.hasOwn(covered, tag(message)?.id));
+            const start = field(row, '覆盖起始楼层', first < 0 ? 0 : first, 'number');
+            const end = field(row, '覆盖截至楼层（必须在总结之前）', candidate.index - 1, 'number');
+            end.min = '-1';
+            if (candidate.index === 0) { start.disabled = end.disabled = true; row.append(el('p', '该总结位于首楼，没有需要隐藏的前文。', 'im-note')); }
+            const preview = field(row, '检测到的总结标签原文', candidate.raw, 'textarea');
+            preview.readOnly = true;
+            const notice = el('p', '', 'im-warning');
+            const adopt = button('确认范围并接管此总结', () => this.attempt(async () => {
+                this.engine.adapter.assertCurrent(handle);
+                const from = Number(start.value), to = Number(end.value);
+                if (!await this.context().Popup.show.confirm('接管手动总结',
+                    '将 #' + candidate.index + ' 作为当前总结，覆盖 #' + from + ' 至 #' + to + ' 中未隐藏的剧情。未选楼层保留；已选剧情最近四层暂留，再聊四层后隐藏。确认该总结已经包含这一范围？')) return;
+                await this.engine.adoptManual({ index: candidate.index, start: from, end: to, fingerprint: report.fingerprint });
+                notice.textContent = '已接管。'; adopt.disabled = true;
+            }));
+            row.append(adopt, notice);
+        }
+        for (const item of report.invalid) content.append(el('p', '#' + item.index + ' 未通过：' + item.error, 'im-warning'));
+        content.append(el('p', '扫描后若聊天有变化，请关闭后重新扫描，避免楼层编号偏移。', 'im-note'));
+        await this.popup(content);
     }
     async settings() {
         const handle = this.engine.adapter.capture();
@@ -179,6 +215,11 @@ export class MemoryUI {
         const usePromptRegex = field(input, '按发送正则读取楼层（默认开启）', settings.usePromptRegex, 'checkbox');
         input.append(el('p', '使用当前启用的全局、角色和预设正则，按普通聊天的用户/AI 类型与深度处理；仅显示美化的规则不参与。关闭后读取原文。Token 与自动触发使用同一份处理后内容。原文及检查点完整保留。', 'im-note'));
         input.append(el('p', '上一份星间总结与用户锁定材料仍作为完整记忆提供。正则去掉的正文细节不会自动补回；此选项不额外载入整套预设或世界书。剧情 Token 只统计楼层，完整请求会另计总结指令和补充材料。', 'im-note'));
+        const external = section(content, '其他插件记忆与手动总结');
+        external.open = true;
+        const includeExternal = field(external, '包含其他插件当前注入的记忆（默认开启）', settings.includeExternalMemory, 'checkbox');
+        const detectManual = field(external, '回复结束后检测手动星间总结（默认开启）', settings.detectManualSummaries, 'checkbox');
+        external.append(el('p', '读取当前有效的标准扩展提示槽；柏宝书 API v1 可补充已保存的历史和状态。只读，不修改对方数据。私有生成钩子临时拼入的内容仍可能无法读取，可在普通聊天生成后使用“扫描并接管手动总结”。检测只提示，接管时确认覆盖范围。', 'im-note'));
         const archive = section(content, '分卷与请求容量');
         const archiveTokens = field(archive, '分卷解锁：有效记忆 Token ≥', settings.archiveTokens, 'number');
         const response = field(archive, '总结最大输出 Token', settings.responseTokens, 'number');
@@ -198,7 +239,7 @@ export class MemoryUI {
         content.append(button('保存设置', () => this.attempt(async () => {
             this.engine.adapter.assertCurrent(handle);
             await this.engine.saveSettings({
-                ...settings, usePromptRegex: usePromptRegex.checked, autoEnabled: auto.checked, autoMessages: Number(messages.value), autoTokens: Number(tokens.value),
+                ...settings, includeExternalMemory: includeExternal.checked, detectManualSummaries: detectManual.checked, usePromptRegex: usePromptRegex.checked, autoEnabled: auto.checked, autoMessages: Number(messages.value), autoTokens: Number(tokens.value),
                 archiveTokens: Number(archiveTokens.value), responseTokens: Number(response.value), contextLimit: Number(capacity.value),
                 ordinaryPrompt: ordinary.value, archivePrompt: archival.value,
                 lockedText: locks.value, foreshadowing: foreshadowing.value, archiveNotes: notes.value,

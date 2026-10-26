@@ -1,3 +1,4 @@
+import { scanTaggedSummaries, manualFingerprint } from './manual.js';
 import {
     KEY, clone, uuid, digest, tag, isStory, isSummary, ensureIds, chatHash, contentHash,
     blankState, stateOf, settingsOf, activeOf, memoryOf, validateActive, hiddenPlan, graceProgress,
@@ -38,11 +39,14 @@ export class MemoryEngine {
         const state = this.state();
         const settings = settingsOf(state);
         const stats = await this.storyInput(handle, handle.chat.filter(isStory), settings);
-        const [tokens, memoryTokens] = await Promise.all([
+        const external = await this.adapter.externalMemory(settings);
+        const [tokens, memoryTokens, externalTokens] = await Promise.all([
             this.adapter.tokens(stats.text), this.adapter.tokens(activeOf(handle.chat, state)?.mes ?? ''),
+            this.adapter.tokens(external.length ? JSON.stringify(external) : ''),
         ]);
+        const manualCount = settings.detectManualSummaries ? scanTaggedSummaries(handle.chat, this.adapter.yaml(), state.activeId).candidates.length : 0;
         this.adapter.assertCurrent(handle);
-        return { count: stats.count, tokens, memoryTokens, usePromptRegex: settings.usePromptRegex, revision: state.revision, error: state.error,
+        return { count: stats.count, tokens, memoryTokens, externalTokens, externalSources: external.map(item => item.source), externalWarnings: external.filter(item => item.coverage?.complete === false).map(item => item.source + '提示记忆覆盖有缺口'), manualCount, usePromptRegex: settings.usePromptRegex, revision: state.revision, error: state.error,
             grace: state.grace ? { retained: state.grace.ids.length, progress: graceProgress(handle.chat, state.grace) } : null,
             pending: !!state.pending, checkpoint: state.lastOperation?.checkpoint ?? state.pending?.checkpoint ?? null };
     }
@@ -82,7 +86,8 @@ export class MemoryEngine {
             const memory = memoryOf(handle.chat, state);
             const coverage = clone(previous ? tag(previous).coverage : {});
             const fresh = handle.chat.filter(m => isStory(m) && !Object.hasOwn(coverage, tag(m).id));
-            if (mode === 'ordinary' && !fresh.length) throw new Error('没有尚未总结的新剧情。');
+            const externalMemory = await this.adapter.externalMemory(settings);
+            if (mode === 'ordinary' && !fresh.length && !externalMemory.length) throw new Error('没有尚未总结的新剧情。');
             const memoryTokens = await this.adapter.tokens(previous?.mes ?? '');
             if (mode === 'archive' && (!previous || memoryTokens < settings.archiveTokens)) throw new Error('分卷尚未解锁：有效记忆需达到 ' + settings.archiveTokens + ' Token。');
             // Archive only reorganizes covered memory; fresh prose stays visible until an ordinary summary.
@@ -91,8 +96,9 @@ export class MemoryEngine {
             const records = source.prepared.filter(record => record.text.trim()).map(({ message, text }) => ({
                 id: tag(message).id, role: message.is_user ? 'user' : 'assistant', name: message.name, text,
             }));
-            if (mode === 'ordinary' && !records.length) throw new Error('待总结楼层处理后为空，请检查发送正则，或在设置中改为读取原文。');
+            if (mode === 'ordinary' && !records.length && !externalMemory.length) throw new Error('待总结楼层处理后为空，请检查发送正则，或在设置中改为读取原文。');
             const input = {
+                externalMemory,
                 previousSummary: previous?.mes ?? '',
                 newMessages: records,
                 characterContext: this.adapter.materials?.() ?? {},
@@ -200,12 +206,112 @@ export class MemoryEngine {
             this.changed();
         }
     }
+    async scanManual() {
+        if (this.running || this.adapter.busy()) throw new Error('请等待当前生成结束后扫描。');
+        const handle = this.adapter.capture();
+        const found = scanTaggedSummaries(handle.chat, this.adapter.yaml(), handle.metadata[KEY]?.activeId ?? null);
+        const fingerprint = await manualFingerprint(handle.chat);
+        this.adapter.assertCurrent(handle);
+        return { ...found, fingerprint };
+    }
+    async adoptManual({ index, start, end, fingerprint }) {
+        if (this.running || this.adapter.busy()) throw new Error('请等待当前生成结束。');
+        const handle = this.adapter.capture();
+        const state = this.state();
+        if (state.pending) throw new Error('请先恢复中断操作。');
+        this.running = true; this.cancelled = false;
+        const unlock = this.adapter.lock();
+        let operation, candidate, beforeTag;
+        try {
+            if (fingerprint !== await manualFingerprint(handle.chat)) throw new Error('扫描后聊天已变化，请重新扫描并确认范围。');
+            const parsed = scanTaggedSummaries(handle.chat, this.adapter.yaml(), state.activeId).candidates.find(item => item.index === index);
+            if (!parsed) throw new Error('该楼不是可接管的星间总结，请重新扫描。');
+            if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > index || end < start - 1 || end >= index) {
+                throw new Error('覆盖范围必须位于总结消息之前，起止楼层须为整数。');
+            }
+            ensureIds(handle.chat);
+            const sourceHash = await chatHash(handle.chat);
+            await validateActive(handle.chat, state);
+            candidate = handle.chat[index];
+            beforeTag = clone(tag(candidate));
+            const summaryId = beforeTag.id;
+            const previous = activeOf(handle.chat, state);
+            const memory = memoryOf(handle.chat, state);
+            const coverage = clone(previous ? tag(previous).coverage : {});
+            const selected = handle.chat.slice(start, end + 1).filter(isStory);
+            for (const message of selected) coverage[tag(message).id] = await contentHash(message);
+            const ancestors = previous ? [tag(previous).id, ...tag(previous).ancestors] : [];
+            const plan = hiddenPlan(handle.chat.slice(0, index), coverage, ancestors, summaryId);
+            if (handle.chat.slice(index + 1).filter(isStory).length >= 4) {
+                plan.hide.push(...plan.retained); plan.retained = [];
+            }
+            await this.guard(handle, sourceHash);
+            await this.adapter.saveVerified(handle);
+            await this.guard(handle, sourceHash);
+            const id = uuid();
+            const checkpoint = await this.adapter.checkpoint(handle, id);
+            await this.guard(handle, sourceHash);
+            operation = { id, mode: parsed.mode, origin: 'manual', sourceMode: 'manual', checkpoint,
+                beforeState: clone(state), beforeHidden: Object.fromEntries(handle.chat.map(message => [tag(message).id, !!message.is_system])),
+                sourceHash, summaryId, sourceRange: { start, end }, hideIds: plan.hide, retained: plan.retained,
+                phase: 'staged', createdAt: new Date().toISOString() };
+            operation.beforeState.lastOperation = state.lastOperation ? { ...clone(state.lastOperation), beforeState: undefined } : null;
+            state.pending = operation;
+            const next = { schemaVersion: 1, revision: memory.revision + 1, mode: parsed.mode, raw: parsed.raw, document: parsed.document };
+            candidate.extra[KEY] = { ...beforeTag, kind: 'summary', origin: 'manual', status: 'staged', operationId: id,
+                mode: parsed.mode, memory: next, coverage, ancestors, renderHash: await digest(candidate.mes) };
+            // Existing message stays in place and its complete text is never rewritten or duplicated.
+            await this.adapter.saveVerified(handle);
+            await this.guard(handle, sourceHash);
+            tag(candidate).status = 'committed';
+            state.activeId = summaryId; state.revision = next.revision;
+            state.grace = plan.retained.length ? { summaryId, ids: plan.retained, operationId: id } : null;
+            operation.appliedIds = [...plan.hide];
+            setHidden(handle.chat, plan.hide, true);
+            operation.phase = 'committed';
+            state.pending = null; state.lastOperation = operation; state.error = '';
+            await this.adapter.saveVerified(handle);
+            await this.adapter.refresh();
+            this.adapter.notify('手动总结已接管，原消息保留，隐藏范围已按确认结果处理。');
+            return next;
+        } catch (error) {
+            try {
+                this.adapter.assertCurrent(handle);
+                if (operation) {
+                    for (const message of handle.chat) {
+                        const id = tag(message)?.id;
+                        if (operation.appliedIds?.includes(id) && message.is_system === true) message.is_system = operation.beforeHidden[id];
+                    }
+                    if (candidate && beforeTag) candidate.extra[KEY] = beforeTag;
+                    handle.metadata[KEY] = { ...clone(operation.beforeState), error: error.message,
+                        pending: { ...operation, phase: 'failed', error: error.message } };
+                    try { await this.adapter.saveVerified(handle); } catch { /* keep checkpoint for recovery */ }
+                    await this.adapter.refresh();
+                }
+            } catch { /* switched chats: recover the original pending operation later */ }
+            throw error;
+        } finally { this.running = false; unlock(); this.changed(); }
+    }
     async tick(allowAuto = false) {
         if (this.running || this.adapter.busy()) return;
         let handle;
         try { handle = this.adapter.capture(); } catch { return; }
         const state = this.state();
         if (state.pending || state.error) return;
+        if (settingsOf(state).detectManualSummaries) {
+            const detected = scanTaggedSummaries(handle.chat, this.adapter.yaml(), state.activeId).candidates;
+            const latest = detected.find(candidate => candidate.index === handle.chat.length - 1 ||
+                (candidate.index === handle.chat.length - 2 && handle.chat[candidate.index].is_user && !handle.chat.at(-1).is_user));
+            if (latest) {
+                const notice = await digest(handle.chat[latest.index].mes);
+                this.adapter.assertCurrent(handle);
+                if (this.manualNotice !== notice) {
+                    this.manualNotice = notice;
+                    this.adapter.notify('检测到手动星间总结，请打开“扫描并接管手动总结”确认覆盖范围。');
+                }
+                return; // Do not immediately generate another automatic summary of this manual summary.
+            }
+        }
         if (state.grace && graceProgress(handle.chat, state.grace) >= 4) {
             this.running = true;
             const unlock = this.adapter.lock();
@@ -268,7 +374,10 @@ export class MemoryEngine {
         for (const message of handle.chat) {
             const prior = saved.get(tag(message)?.id);
             if (prior) message.is_system = !!prior.is_system;
-            if (tag(message)?.operationId === op.id && isSummary(message)) {
+            if (op.origin === 'manual' && tag(message)?.id === op.summaryId && prior) {
+                // A manual summary already existed in the checkpoint: undo only its adoption metadata.
+                message.extra[KEY] = clone(tag(prior));
+            } else if (tag(message)?.operationId === op.id && isSummary(message)) {
                 message.is_system = true; tag(message).status = 'aborted';
             }
         }

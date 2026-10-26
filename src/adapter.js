@@ -1,3 +1,4 @@
+import { readExternalMemory } from './external.js';
 import { KEY, clone, digest, projection, tag, uuid } from './model.js';
 
 // Internal endpoints are isolated here; supported contracts are recorded in docs/compatibility.md.
@@ -139,6 +140,13 @@ export class TavernAdapter {
             if (typeof text !== 'string') throw new Error('酒馆正则返回了无效结果，原文未改动。');
             return { message, text };
         });
+    }
+    async externalMemory(settings) {
+        if (!settings.includeExternalMemory) return [];
+        const handle = this.capture();
+        const sources = await readExternalMemory(this.context(), handle);
+        this.assertCurrent(handle);
+        return sources;
     }
     async tokens(text) {
         const count = await this.context().getTokenCountAsync(text);

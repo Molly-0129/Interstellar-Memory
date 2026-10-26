@@ -71,7 +71,7 @@ export async function validateActive(chat, state) {
 }
 export const DEFAULTS = Object.freeze({
     autoEnabled: false, autoMessages: 200, autoTokens: 256000, archiveTokens: 64000,
-    responseTokens: 65000, contextLimit: 0, usePromptRegex: true,
+    responseTokens: 65000, contextLimit: 0, usePromptRegex: true, includeExternalMemory: true, detectManualSummaries: true,
     lockedText: '', archiveNotes: '', foreshadowing: '', relevantSettings: '',
     ordinaryPrompt: '', archivePrompt: '',
 });
@@ -81,7 +81,7 @@ export function validateSettings(value) {
         if (!Number.isSafeInteger(value[key]) || value[key] <= 0) throw new Error(key + ' 必须为正整数。');
     }
     if (!Number.isSafeInteger(value.contextLimit) || value.contextLimit < 0) throw new Error('上下文容量必须为非负整数；0 表示使用酒馆设置。');
-    for (const key of ['autoEnabled', 'usePromptRegex']) if (typeof value[key] !== 'boolean') throw new Error(key + ' 必须是开关。');
+    for (const key of ['autoEnabled', 'usePromptRegex', 'includeExternalMemory', 'detectManualSummaries']) if (typeof value[key] !== 'boolean') throw new Error(key + ' 必须是开关。');
     for (const key of ['lockedText','archiveNotes','foreshadowing','relevantSettings','ordinaryPrompt','archivePrompt']) if (typeof value[key] !== 'string') throw new Error(key + ' 必须是文本。');
     return value;
 }
